@@ -24,9 +24,21 @@ inputs:
     required: false
     default: ${{ github.event.comment.id }}
   token:
-    description: 'GitHub token used to read the PR body. Needs pull-requests: read at minimum.'
+    description: 'GitHub token used to read the PR body. Needs pull-requests: read at minimum, and pull-requests: write when report is comment.'
     required: false
     default: ${{ github.token }}
+  report:
+    description: >-
+      How a finding reaches the pull request. `check` (default) fails the job, so
+      a ruleset can require this action as a status check. `comment` posts the
+      findings in one pull-request comment, rewrites it on a later run, and
+      removes it once the body is clean, so the job stays green: an advisory
+      voice, and one that does not need a `pull_request` trigger on `edited`. A
+      checker that could not run still fails the job either way, and in comment
+      mode it also appears in the comment, because a run with no verdict must not
+      read as a clean one.
+    required: false
+    default: 'check'
   node-version:
     description: 'Node.js major version used to run the mermaid checker.'
     required: false
@@ -93,7 +105,10 @@ runs:
         PR_NUMBER: ${{ inputs.pr }}
         COMMENT_ID: ${{ inputs.comment }}
         ACTION_DIR: ${{ github.action_path }}
+        REPORT: ${{ inputs.report }}
+        FINDINGS: ${{ runner.temp }}/gh-pr-body-format.txt
       run: |
+        : > "$FINDINGS"
         if [ -z "$PR_NUMBER" ] && [ -z "$COMMENT_ID" ]; then
           echo "::notice::No pull-request number or comment id available (not a pull_request or issue_comment event); skipping."
           echo "rc=0" >> "$GITHUB_OUTPUT"
@@ -102,7 +117,9 @@ runs:
 
         # Both checkers run even when one is red, so an author with a wrapped
         # paragraph AND a bad diagram sees both findings in one run. errexit is
-        # on by default, so capture each rc with it off.
+        # on by default, so capture each rc with it off. Each checker's output is
+        # kept in a file as well as printed, because the comment reporter quotes
+        # it and a step cannot read another step's log.
         set +e
         if [ -n "$COMMENT_ID" ]; then
           # Comment mode: one comment, one REST fetch, and the mermaid checker
@@ -110,22 +127,28 @@ runs:
           # the job stays read-only and never gains write scopes; the checker
           # defangs `::` workflow commands when it echoes findings.
           python3 "$ACTION_DIR/scripts/check-pr-body-format.py" \
-            --repo "$PR_REPO" --comment "$COMMENT_ID"
+            --repo "$PR_REPO" --comment "$COMMENT_ID" > "$FINDINGS" 2>&1
           rc1=$?
+          cat "$FINDINGS"
           echo "rc=$rc1" >> "$GITHUB_OUTPUT"
           set -e
           exit "$rc1"
         fi
         python3 "$ACTION_DIR/scripts/check-pr-body-format.py" \
-          --repo "$PR_REPO" --pr "$PR_NUMBER"
+          --repo "$PR_REPO" --pr "$PR_NUMBER" > "$FINDINGS" 2>&1
         rc1=$?
+        cat "$FINDINGS"
         node "$ACTION_DIR/scripts/check-pr-body-mermaid.mjs" \
-          --repo "$PR_REPO" --pr "$PR_NUMBER"
+          --repo "$PR_REPO" --pr "$PR_NUMBER" >> "$FINDINGS" 2>&1
         rc2=$?
         set -e
-        rc=$((rc1 || rc2))
+        # The larger of the two: 2 (a checker that could not run) outranks 1.
+        rc=$rc1
+        if [ "$rc2" -gt "$rc" ]; then rc=$rc2; fi
         echo "rc=$rc" >> "$GITHUB_OUTPUT"
-        exit "$rc"
+        if [ "$rc" -ge 2 ]; then exit 1; fi
+        if [ "$rc" -eq 1 ] && [ "$REPORT" != 'comment' ]; then exit 1; fi
+        exit 0
 
     # The prose step runs after the format step and never short-circuits it: an
     # author with a wrapped paragraph AND an off-house sentence should see both
@@ -164,12 +187,16 @@ runs:
         RULES_DIR: ${{ inputs.prose-rules-dir }}
         PROSE_FAIL: ${{ inputs.prose-fail }}
         ACTION_DIR: ${{ github.action_path }}
+        PROSE_FINDINGS: ${{ runner.temp }}/gh-pr-body-prose.txt
       run: |
+        : > "$PROSE_FINDINGS"
         set +e
         python3 "$ACTION_DIR/scripts/check-pr-body-prose.py" \
-          --repo "$PR_REPO" --pr "$PR_NUMBER" --rules-dir "$RULES_DIR"
+          --repo "$PR_REPO" --pr "$PR_NUMBER" --rules-dir "$RULES_DIR" \
+          > "$PROSE_FINDINGS" 2>&1
         rc=$?
         set -e
+        cat "$PROSE_FINDINGS"
         echo "rc=$rc" >> "$GITHUB_OUTPUT"
         # rc 2 is "the linter never ran", which is a failure however the repo
         # has set prose-fail: a check that did not start has not passed.
@@ -183,3 +210,27 @@ runs:
         if [ "$rc" -eq 1 ]; then
           echo "::warning::The description does not match this repository's prose rules; see the step log."
         fi
+
+    # The one step that speaks in the pull request rather than in the check list.
+    # It runs whatever the two checkers decided: a finding is exactly what it is
+    # here to carry, and a checker that could not run has to appear as well, or a
+    # run with no verdict would read as a clean one.
+    - name: Report findings as a pull-request comment
+      if: ${{ always() && inputs.report == 'comment' && inputs.pr != '' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        PR_REPO: ${{ inputs.repo }}
+        PR_NUMBER: ${{ inputs.pr }}
+        ACTION_DIR: ${{ github.action_path }}
+        FORMAT_RC: ${{ steps.check.outputs.rc }}
+        PROSE_RC: ${{ steps.prose.outputs.rc }}
+        FINDINGS: ${{ runner.temp }}/gh-pr-body-format.txt
+        PROSE_FINDINGS: ${{ runner.temp }}/gh-pr-body-prose.txt
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      run: |
+        python3 "$ACTION_DIR/scripts/report-comment.py" \
+          --repo "$PR_REPO" --pr "$PR_NUMBER" --token "$GITHUB_TOKEN" \
+          --run-url "$RUN_URL" \
+          --format-rc "${FORMAT_RC:-0}" --format-file "$FINDINGS" \
+          --prose-rc "${PROSE_RC:-0}" --prose-file "$PROSE_FINDINGS"

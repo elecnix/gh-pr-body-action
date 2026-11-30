@@ -26,6 +26,12 @@ jobs:
       - name: Python checker unit tests
         run: python3 scripts/test_check_pr_body_format.py
 
+      # The comment reporter decides whether a comment is written, rewritten or
+      # taken back, and every one of those is a way to be wrong on a public
+      # pull request.
+      - name: Comment reporter unit tests
+        run: python3 scripts/test_report_comment.py
+
   test-prose-checker:
     runs-on: ubuntu-latest
     steps:

@@ -62,6 +62,39 @@ The body itself is read via the GitHub API, so the two rendering checks need no 
 
 Without it the prose step reports "skipped, no rules found" and the job stays green.
 
+### A gate or a comment
+
+`report` decides how a finding reaches the pull request.
+
+`check`, the default, fails the job. That is what a required status check needs: a red result that a ruleset can refuse a merge on.
+
+`comment` posts the findings in one comment, rewrites that comment on a later run, and removes it once the body is clean. The job stays green, so nothing gates the merge. It also means the workflow no longer needs a `pull_request` trigger on `edited`: a body edit does not have to re-run it. That is the point rather than a saving, because a re-run that the next edit cancels leaves a cancelled check behind, and a cancelled check is never green.
+
+```yaml
+name: pr-body-format
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write   # comment mode writes a comment; read is not enough
+
+jobs:
+  pr-body-format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: elecnix/gh-pr-body-action@v1
+        with:
+          report: comment
+```
+
+One comment per pull request, not one per run: a marker in the comment's body is what the next run finds and rewrites. The findings are quoted inside a fenced block, so an `@mention` in your description notifies nobody and a `::error::` line stays inert.
+
+A checker that could not run still fails the job in this mode, and it appears in the comment as well. A run that produced no verdict must not read as a clean one.
+
 ### Inputs
 
 | Input | Default | Description |
@@ -69,7 +102,8 @@ Without it the prose step reports "skipped, no rules found" and the job stays gr
 | `repo` | `github.repository` | `OWNER/REPO` of the pull request |
 | `pr` | `github.event.pull_request.number` | pull-request number |
 | `comment` | `github.event.comment.id` | PR-comment id. When set, the format checker runs against that comment instead of the PR description (the mermaid checker has no comment mode and is skipped). Mutually exclusive with `pr`. |
-| `token` | `github.token` | token used to read the PR body (`pull-requests: read` suffices) |
+| `token` | `github.token` | token used to read the PR body (`pull-requests: read` suffices; `write` for `report: comment`) |
+| `report` | `check` | `check` fails the job on a finding, so a ruleset can require it. `comment` posts the findings as one comment and keeps the job green. See [A gate or a comment](#a-gate-or-a-comment). |
 | `node-version` | `22` | Node major for the mermaid checker |
 | `prose` | `true` | lint the description against your repo's own prose rules. Set to `false` to turn the step off. |
 | `prose-fail` | `false` | whether a prose finding fails the job. See [Prose](#prose-your-rules-not-ours). |
