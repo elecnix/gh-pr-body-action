@@ -8,7 +8,7 @@
     "test": "node --test test_check_pr_body_mermaid.mjs"
   },
   "dependencies": {
-    "jsdom": "^24.1.1",
+    "jsdom": "^31.3.0",
     "mermaid": "11.16.1"
   },
   "engines": {
